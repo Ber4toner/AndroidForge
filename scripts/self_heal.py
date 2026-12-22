@@ -334,6 +334,200 @@ def heal_android_manifest_package(root: Path, fixes: list[dict], warnings: list[
         return
 
     # Look for namespace= first (modern AGP)
+    ns_match = re.search(r'\bnamespace\s*=?\s*["\']([^"\']+)["\']', app_gradle)
+    if ns_match:
+        return  # namespace is set, no need to patch manifest
+
+    # Look for applicationId
+    appid_match = re.search(r'applicationId\s*["\']?\s*=?\s*["\']([^"\']+)["\']', app_gradle)
+    if not appid_match:
+        return
+    application_id = appid_match.group(1)
+
+    for manifest in manifests:
+        content = read_file(manifest)
+        if "package=" in content or 'package =' in content:
+            continue  # already has package attribute
+        # Insert package attribute into the <manifest> opening tag
+        new_content = re.sub(
+            r"(<manifest[^>]*?)(/?>)",
+            rf'\1 package="{application_id}"\2',
+            content,
+            count=1,
+        )
+        if new_content != content:
+            manifest.write_text(new_content)
+            fixes.append({
+                "name": "add_manifest_package",
+                "action": f"added package=\"{application_id}\" to {manifest.relative_to(root) if manifest.is_relative_to(root) else manifest}",
+                "reason": "build.gradle has no `namespace` and AndroidManifest.xml had no `package` attribute — added one based on applicationId.",
+            })
+
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+def main() -> int:
+    parser = argparse.ArgumentParser(description="AndroidForge self-healing system")
+    parser.add_argument("--root", required=True, help="Project root path")
+    parser.add_argument("--detect", required=True, help="Detection JSON (string or path)")
+    parser.add_argument("--toolchain", required=True, help="Toolchain JSON (string or path)")
+    parser.add_argument("--android-sdk", default=os.environ.get("ANDROID_HOME", "/opt/android-sdk"))
+    parser.add_argument("--output", default=None, help="Write JSON report to this file")
+    args = parser.parse_args()
+
+    def load(s: str) -> Any:
+        if Path(s).exists():
+            return json.loads(Path(s).read_text())
+        return json.loads(s)
+
+    detect = load(args.detect)
+    toolchain = load(args.toolchain)
+    root = Path(args.root).resolve()
+
+    fixes: list[dict] = []
+    warnings: list[dict] = []
+
+    # 1. Gradle wrapper version vs AGP
+    agp_version = (detect.get("versions") or {}).get("agp_version")
+    if not agp_version:
+        # Fall back to scanning build files directly
+        for grad_file in [root / "build.gradle.kts", root / "build.gradle",
+                          root / "app" / "build.gradle.kts", root / "app" / "build.gradle"]:
+            if grad_file.exists():
+                agp_version = parse_agp_version(read_file(grad_file))
+                if agp_version:
+                    break
+    heal_gradle_wrapper(root, agp_version, fixes)
+
+    # 2. Missing gradlew / wrapper jar
+    heal_missing_gradlew(root, fixes)
+
+    # 3. Missing local.properties
+    heal_missing_local_properties(root, args.android_sdk, fixes)
+
+    # 4. AndroidManifest package attribute (for old projects)
+    heal_android_manifest_package(root, fixes, warnings)
+
+    # 5. Detect duplicate top-level classes (warn-only, do NOT auto-delete)
+    detect_duplicate_classes(root, warnings)
+
+    # 6. Detect RepositoriesMode conflict (warn-only)
+    detect_repositories_mode_conflict(root, warnings)
+
+    report = {
+        "project_root": str(root),
+        "agp_version": agp_version,
+        "fixes_applied": fixes,
+        "warnings": warnings,
+        "summary": f"{len(fixes)} fix(es) applied, {len(warnings)} warning(s)",
+    }
+
+    output = json.dumps(report, indent=2)
+    if args.output:
+        Path(args.output).write_text(output)
+    else:
+        print(output)
+
+    # Also surface key fields to GITHUB_OUTPUT
+    gh_output = os.environ.get("GITHUB_OUTPUT")
+    if gh_output:
+        with open(gh_output, "a", encoding="utf-8") as f:
+            f.write(f"self_heal_fixes={len(fixes)}\n")
+            f.write(f"self_heal_warnings={len(warnings)}\n")
+            f.write(f"json<<EOF\n{json.dumps(report)}\nEOF\n")
+
+    # Also emit a step summary
+    summary_file = os.environ.get("GITHUB_STEP_SUMMARY")
+    if summary_file:
+        with open(summary_file, "a", encoding="utf-8") as f:
+            f.write("\n## 🩹 Self-healing report\n\n")
+            f.write(f"{len(fixes)} fix(es) applied, {len(warnings)} warning(s)\n\n")
+            if fixes:
+                f.write("### Fixes applied\n")
+                for fix in fixes:
+                    f.write(f"- **{fix['name']}**: {fix.get('action','')} — {fix.get('reason','')}\n")
+                f.write("\n")
+            if warnings:
+                f.write("### Warnings (not auto-fixable)\n")
+                for w in warnings:
+                    f.write(f"- ⚠️ **{w.get('kind','?')}**: {w.get('hint','')}\n")
+                    if "file" in w:
+                        f.write(f"  - File: `{w['file']}`\n")
+                    if "files" in w:
+                        f.write(f"  - Files: {', '.join(w['files'])}\n")
+                f.write("\n")
+
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+ [str(f.relative_to(root) if f.is_relative_to(root) else f) for f in files],
+                "hint": "Kotlin refuses to compile 'Redeclaration: class X'. Delete one of the duplicates.",
+            })
+
+
+def detect_repositories_mode_conflict(root: Path, warnings: list[dict]) -> None:
+    """If settings.gradle(.kts) declares FAIL_ON_PROJECT_REPOS but a
+    build.gradle file still has `repositories { }` (other than inside
+    pluginManagement or buildscript), warn.
+    """
+    settings_files = [
+        root / "settings.gradle",
+        root / "settings.gradle.kts",
+    ]
+    has_forbid = False
+    for sf in settings_files:
+        if not sf.exists():
+            continue
+        if "FAIL_ON_PROJECT_REPOS" in read_file(sf):
+            has_forbid = True
+            break
+    if not has_forbid:
+        return
+
+    for bf in [root / "build.gradle", root / "build.gradle.kts",
+               root / "app" / "build.gradle", root / "app" / "build.gradle.kts"]:
+        if not bf.exists():
+            continue
+        content = read_file(bf)
+        # Look for a `repositories {` block NOT inside `buildscript {}` or
+        # `pluginManagement {}` (those are allowed even with FAIL_ON_PROJECT_REPOS).
+        # Simple heuristic: find `repositories {` and check the surrounding context.
+        for m in re.finditer(r"^\s*repositories\s*\{", content, re.MULTILINE):
+            # Look backwards for buildscript / pluginManagement
+            before = content[:m.start()].rstrip()
+            if before.endswith("buildscript") or "pluginManagement" in before.rsplit("\n", 5)[-1:]:
+                continue
+            warnings.append({
+                "kind": "repositories_mode_conflict",
+                "file": str(bf.relative_to(root) if bf.is_relative_to(root) else bf),
+                "hint": "settings.gradle declares FAIL_ON_PROJECT_REPOS but this build.gradle has a project-level `repositories {}` block — Gradle will fail. Either remove the block from build.gradle or relax the RepositoriesMode in settings.gradle.",
+            })
+            break  # one warning per file is enough
+
+
+def heal_android_manifest_package(root: Path, fixes: list[dict], warnings: list[dict]) -> None:
+    """For very old projects that don't have `namespace` in build.gradle
+    and have an AndroidManifest.xml without a `package` attribute, add one
+    based on the applicationId.
+    """
+    # Find AndroidManifest.xml
+    manifests = list(root.rglob("AndroidManifest.xml"))
+    if not manifests:
+        return
+
+    # Find applicationId from app/build.gradle(.kts)
+    app_gradle = None
+    for cand in [root / "app" / "build.gradle", root / "app" / "build.gradle.kts"]:
+        if cand.exists():
+            app_gradle = read_file(cand)
+            break
+    if not app_gradle:
+        return
+
+    # Look for namespace= first (modern AGP)
     ns_match = re.search(r'namespace\s*=\s*["\']([^"\']+)["\']', app_gradle)
     if ns_match:
         return  # namespace is set, no need to patch manifest
