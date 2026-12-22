@@ -149,13 +149,41 @@ jobs:
         run: python3 scripts/extract_zip.py --zip "${{ steps.acquire.outputs.zip_path }}"
 
       # ---------------------------------------------------------------------
+      # Adim 2b: Web projesi (Capacitor) ise Android projesini olustur
+      # ---------------------------------------------------------------------
+      - name: Node.js kur
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Web projesinden Android projesi olustur (Capacitor)
+        id: web
+        shell: bash
+        env:
+          ROOT: ${{ steps.extract.outputs.project_root }}
+        run: |
+          set -euo pipefail
+          cd "$ROOT"
+          if compgen -G "capacitor.config.*" >/dev/null && [ -f package.json ] && [ ! -f android/settings.gradle ]; then
+            npm install
+            npm run build
+            # Capacitor 6: imajdaki JDK 17 ile derlenir (7 surumu JDK 21 ister)
+            npm install --no-save @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6
+            npx cap add android
+            npx cap sync android
+            echo "project_root=$ROOT/android" >> "$GITHUB_OUTPUT"
+          else
+            echo "project_root=$ROOT" >> "$GITHUB_OUTPUT"
+          fi
+
+      # ---------------------------------------------------------------------
       # Step 3: Detect project (writes detection.json)
       # ---------------------------------------------------------------------
       - name: Detect project type
         id: detect
         run: |
           python3 scripts/detect_project.py \
-            --root "${{ steps.extract.outputs.project_root }}" \
+            --root "${{ steps.web.outputs.project_root }}" \
             --output detection.json
           echo "::group::Detection JSON"
           cat detection.json
@@ -168,7 +196,7 @@ jobs:
         id: toolchain
         run: |
           python3 scripts/setup_environment.py \
-            --root "${{ steps.extract.outputs.project_root }}" \
+            --root "${{ steps.web.outputs.project_root }}" \
             --detect detection.json \
             --android-sdk "$ANDROID_HOME" \
             --output toolchain.json
@@ -183,7 +211,7 @@ jobs:
         id: self_heal
         run: |
           python3 scripts/self_heal.py \
-            --root "${{ steps.extract.outputs.project_root }}" \
+            --root "${{ steps.web.outputs.project_root }}" \
             --detect detection.json \
             --toolchain toolchain.json \
             --android-sdk "$ANDROID_HOME" \
@@ -278,7 +306,7 @@ jobs:
           path: |
             /root/.gradle/caches
             /root/.gradle/wrapper
-            ${{ steps.extract.outputs.project_root }}/.gradle
+            ${{ steps.web.outputs.project_root }}/.gradle
           key: gradle-${{ steps.toolchain.outputs.gradle_version }}-${{ hashFiles('**/build.gradle*', '**/gradle-wrapper.properties', '**/libs.versions.toml') }}
           restore-keys: |
             gradle-${{ steps.toolchain.outputs.gradle_version }}-
@@ -333,7 +361,7 @@ jobs:
         continue-on-error: true
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/build_project.py" \
-            --root "${{ steps.extract.outputs.project_root }}" \
+            --root "${{ steps.web.outputs.project_root }}" \
             --detect "$GITHUB_WORKSPACE/detection.json" \
             --toolchain "$GITHUB_WORKSPACE/toolchain.json" \
             --variant "${{ inputs.build_variant || 'auto' }}" \
@@ -353,7 +381,7 @@ jobs:
         if: always()
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/collect_apk.py" \
-            --root "${{ steps.extract.outputs.project_root }}" \
+            --root "${{ steps.web.outputs.project_root }}" \
             --variant "${{ inputs.build_variant || 'auto' }}" \
             --output-dir "$GITHUB_WORKSPACE/output" \
             --output-json "$GITHUB_WORKSPACE/collect.json" || true
@@ -489,9 +517,9 @@ jobs:
           name: AndroidForge-logs
           path: |
             .androidforge/logs/
-            ${{ steps.extract.outputs.project_root }}/build/outputs/
-            ${{ steps.extract.outputs.project_root }}/**/build/reports/
-            ${{ steps.extract.outputs.project_root }}/**/build/outputs/
+            ${{ steps.web.outputs.project_root }}/build/outputs/
+            ${{ steps.web.outputs.project_root }}/**/build/reports/
+            ${{ steps.web.outputs.project_root }}/**/build/outputs/
           if-no-files-found: ignore
           retention-days: 14
 
@@ -502,7 +530,7 @@ jobs:
         if: steps.build.outputs.build_succeeded != 'true'
         run: |
           python3 "$GITHUB_WORKSPACE/scripts/diagnose_failure.py" \
-            --root "${{ steps.extract.outputs.project_root }}" \
+            --root "${{ steps.web.outputs.project_root }}" \
             --log-dir "$GITHUB_WORKSPACE/.androidforge/logs" || true
 
       # ---------------------------------------------------------------------
